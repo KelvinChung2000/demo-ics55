@@ -1,0 +1,202 @@
+version: "3"
+
+vars:
+  BASE: ../byterv
+  SUBMISSION: ../..
+  MODEL: "{{.SUBMISSION}}/test/model"
+  SHARED: "{{.BASE}}/rtl/macc_vec.v {{.BASE}}/rtl/mux4.v {{.BASE}}/rtl/lc_chain.v"
+  CELLS: "{{.BASE}}/rtl/lc.v {{.BASE}}/rtl/lut4.v {{.BASE}}/rtl/dff.v {{.BASE}}/rtl/macc_model.v"
+  RTL: "rtl/core.v rtl/regfile.v {{.SHARED}}"
+  FASM: '{{.FASM | default "bitstream/byterv24.fasm"}}'
+  ABC_PERIOD: '{{.ABC_PERIOD | default "4.2"}}'
+  REFINE: '{{.REFINE | default "420"}}'
+  SEEDS: '{{.SEEDS | default "22"}}'
+  CLANG: '{{.CLANG | default "clang"}}'
+  LLD: '{{.LLD | default "ld.lld"}}'
+  CLOCK_NS: '{{.CLOCK_NS | default "11.450"}}'
+  FRAMES: '{{.FRAMES | default "5000"}}'
+  MODE: '{{.MODE | default "2"}}'
+  BIT_GEN: '{{.BIT_GEN | default "uv run --no-project --with FABulous-bit-gen==0.4.0 bit_gen"}}'
+  PYTEST: "uv run -q --no-project --with pytest --with pytest-xdist pytest test -q -p no:cacheprovider --fasm {{.FASM}}"
+  FABRIC_ARGS: -I build/fabric -s byterv24_fabric_tb -c build/fabric/rtl.f test/byterv24_fabric_tb.v board/memory_port.v
+  DOOM_REVISION: e257a09527062bfb986b6e5e0780839b6cbd5b71
+  WAD_URL: https://github.com/Akbar30Bill/DOOM_wads/raw/master/doom1.wad
+  WAD_MD5: f0cefca49926d00903cf57551d901abe
+  DOOM_ARGS: image=build/doom/obj/doom.bin wad=build/doom/doom1.wad clock_ns={{.CLOCK_NS}}
+
+env:
+  CCACHE_DISABLE: "1"
+
+tasks:
+  default:
+    desc: Build every stage and run every test except test-spi and test-doom
+    cmds:
+      - task: test-rtl
+      - task: test-netlist
+      - task: test-route
+      - task: test-fabric
+
+  test-rtl:
+    desc: Every instruction and 150 random programs, RTL against the ISS in lockstep
+    deps: [build-lockstep]
+    cmds:
+      - "{{.PYTEST}} -m 'not spi and not fabric' -k 'operation or branch or load or texture or store or displacement or upper or jump or random_program' -n auto"
+
+  test-netlist:
+    desc: The RTL top and the mapped netlist, through their pads from random power-up state
+    deps: [build-lockstep, build-systems]
+    cmds:
+      - "{{.PYTEST}} -k 'pads or fits' -n auto"
+
+  test-route:
+    desc: Trace every pin of FASM back to its driver and compare with the netlist
+    deps: [netlist]
+    cmds:
+      - "{{.PYTEST}} -k route"
+
+  test-fabric:
+    desc: Run FASM on the eFPGA_top RTL with its configuration preset, 4 programs
+    deps: [build-emulated, build-lockstep]
+    cmds:
+      - "{{.PYTEST}} -m fabric -n 4"
+
+  test-spi:
+    desc: Load FASM into the eFPGA_top RTL over SPI, then run a program; about 9 min
+    deps: [build-loaded, build-lockstep]
+    cmds:
+      - "{{.PYTEST}} -m spi"
+
+  test-doom:
+    desc: Start Doom on the RTL, the mapped netlist and the clock model; their cycles and pictures must agree
+    deps: [build-doom, build-systems, build-clocks]
+    cmds:
+      - mkdir -p build/doom/check
+      - >-
+        for stage in build/system_rtl/system build/system_netlist/system build/clocks;
+        do echo $stage {{.DOOM_ARGS}} frames=40 mode=2 "2> build/doom/check/$(basename $(dirname $stage)).txt > /dev/null"; done | xargs -P 3 -I{} sh -c '{}'
+      - grep -h pictures build/doom/check/system_rtl.txt build/doom/check/system_netlist.txt build/doom/check/build.txt | tee build/doom/check/all.txt
+      - test $(sort -u build/doom/check/all.txt | wc -l) = 1
+
+  doom:
+    desc: Run FRAMES frames of Doom on the clock model; MODE is 0 title, 1 play, 2 timedemo; pictures in build/doom/pictures
+    deps: [build-doom, build-clocks]
+    cmds:
+      - mkdir -p build/doom/pictures
+      - build/clocks {{.DOOM_ARGS}} frames={{.FRAMES}} mode={{.MODE}} pictures=build/doom/pictures every=100
+
+  build-lockstep:
+    run: once
+    cmds:
+      - mkdir -p build/lockstep
+      - >-
+        verilator --cc --exe --build -O3 -Wno-fatal --x-initial unique --public-flat-rw --top-module core -Mdir build/lockstep
+        -CFLAGS "-O2 -std=c++20" {{.RTL}} {{.CELLS}} test/lockstep.cpp -o lockstep > build/lockstep/verilator.log 2>&1
+
+  build-clocks:
+    run: once
+    cmds:
+      - mkdir -p build
+      - g++ -O3 -std=c++20 test/clocks.cpp -o build/clocks
+
+  build-systems:
+    deps: [netlist]
+    vars:
+      VERILATE: >-
+        verilator --cc --exe --build -j 4 -O3 --x-initial unique -Wno-fatal --no-timing --top-module system
+        -MAKEFLAGS OPT_FAST=-O3 -CFLAGS "-O3 -std=c++20" -o system test/system.v board/memory_port.v test/board.cpp {{.CELLS}}
+    cmds:
+      - mkdir -p build/system_rtl build/system_netlist
+      - "{{.VERILATE}} -Mdir build/system_rtl rtl/byterv24.v {{.RTL}} > build/system_rtl/verilator.log 2>&1"
+      - "{{.VERILATE}} -Mdir build/system_netlist build/netlist.v > build/system_netlist/verilator.log 2>&1"
+
+  fetch-doom:
+    run: once
+    status:
+      - test -f build/doom/src/r_draw.c
+      - echo "{{.WAD_MD5}}  build/doom/doom1.wad" | md5sum -c
+    cmds:
+      - mkdir -p build/doom/src
+      - curl -sfL https://github.com/ozkl/doomgeneric/archive/{{.DOOM_REVISION}}.tar.gz | tar -xz -C build/doom/src --strip-components=2 doomgeneric-{{.DOOM_REVISION}}/doomgeneric
+      - curl -sfL -o build/doom/doom1.wad {{.WAD_URL}}
+      - echo "{{.WAD_MD5}}  build/doom/doom1.wad" | md5sum -c
+
+  build-doom:
+    desc: Compile Doom with CLANG and LLD; image in build/doom/obj/doom.bin
+    deps: [fetch-doom]
+    cmds:
+      - sw/doom/compile.sh build/doom/src build/doom/obj {{.CLANG}} {{.LLD}}
+
+  netlist:
+    desc: Synthesise rtl/ and map it with flow/recipe.abc; netlist in build/netlist.txt
+    run: once
+    cmds:
+      - mkdir -p build
+      - yosys -q -s flow/synth.ys
+      - >-
+        ABC_DESIGN=build/pre.json ABC_EXE=$(which yosys-abc) ABC_PERIOD={{.ABC_PERIOD}}
+        yosys -q -p "read_rtlil build/pre.il; abc -lut 4 -exe $PWD/{{.BASE}}/flow/abc_timed.py -script flow/recipe.abc; script {{.BASE}}/flow/map.ys"
+      - python3 {{.BASE}}/flow/export.py build/synth.json build/netlist.txt 0
+
+  model:
+    internal: true
+    run: once
+    cmds:
+      - mkdir -p build/model
+      - for f in {{.MODEL}}/fabulous/*.gz; do gunzip -c $f > build/model/$(basename $f .gz); done
+      - for f in {{.MODEL}}/timing/Cworst_125C/*.gz; do gunzip -c $f > build/model/t_$(basename $f .gz); done
+
+  build-pnr:
+    internal: true
+    run: once
+    env:
+      RUSTFLAGS: -C target-cpu=native
+      CARGO_TARGET_DIR: "{{.ROOT_DIR}}/build/pnr"
+    cmds:
+      - cargo build -q --release --manifest-path {{.BASE}}/flow/pnr/Cargo.toml
+
+  pnr:
+    desc: Place and route build/netlist.txt with SEEDS seeds, each refined for REFINE s; route in build/route.fasm
+    deps: [netlist, model, build-pnr]
+    cmds:
+      - >-
+        build/pnr/release/pnr model=build/model skew=1 netlist=build/netlist.txt out=build/route.fasm threads=$(nproc)
+        seed=1 seeds={{.SEEDS}} keep=$(nproc) effort=10 sharpness=8 memory=0.98 momentum=0 settle=3000000 margin=0.93
+        growth=1 heat=0.03 refine={{.REFINE}} exponent=1 masking=1 paths=10 placed=0 wire=80 > build/pnr.log
+      - mv build/route.fasm.place build/route.place
+      - grep '^best' build/pnr.log
+
+  timing:
+    desc: Clock period of FASM with clock skew, and its 10 worst paths
+    deps: [netlist, model, build-pnr]
+    cmds:
+      - >-
+        build/pnr/release/pnr model=build/model netlist=build/netlist.txt time={{.FASM}}
+        start={{.FASM | replace ".fasm" ".place"}} skew=1 masking=1 threads=4 paths=10
+
+  bitstream:
+    desc: Turn FASM into a bitstream, build/fabric/byterv24.hex
+    deps: [model]
+    run: once
+    cmds:
+      - mkdir -p build/fabric
+      - cp {{.FASM}} build/fabric/byterv24.fasm
+      - "{{.BIT_GEN}} -genBitstream build/fabric/byterv24.fasm build/model/bitStreamSpec.bin build/fabric/byterv24.bin > build/fabric/bit_gen.log"
+      - python3 {{.SUBMISSION}}/test/scripts/makehex.py build/fabric/byterv24.bin 65536 build/fabric/byterv24.hex
+
+  fabric-inputs:
+    internal: true
+    deps: [bitstream]
+    run: once
+    cmds:
+      - python3 {{.BASE}}/test/fabric_sim.py {{.FASM | replace ".fasm" ".place"}} {{.SUBMISSION}} build/fabric/byterv24.vh
+
+  build-emulated:
+    deps: [fabric-inputs]
+    cmds:
+      - iverilog -g2012 -D EMULATION {{.FABRIC_ARGS}} -o build/fabric/emulated.vvp > build/fabric/emulated.log 2>&1
+      - "! grep -m1 'Emulate_Bitstream undefined' build/fabric/emulated.log"
+
+  build-loaded:
+    deps: [fabric-inputs]
+    cmds:
+      - iverilog -g2012 {{.FABRIC_ARGS}} -o build/fabric/loaded.vvp > build/fabric/loaded.log 2>&1

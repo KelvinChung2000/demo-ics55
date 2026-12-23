@@ -1,0 +1,25 @@
+strash
+ifraig
+scorr
+strash
+&get -n
+&syn2
+&put
+&get -n
+&syn3
+&syn3
+&put
+dch -f
+if -K 4 -a
+mfs2 -a
+mfs2 -a -W 6 -F 60 -D 6 -L 200
+strash
+&get -n
+&syn3
+&syn3
+&put
+strash
+dch
+if -K 4 -C 24 -F 3 -A 4
+mfs2
+mfs2 -a -L 100

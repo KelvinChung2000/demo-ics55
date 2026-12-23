@@ -1,0 +1,5 @@
+opt_lut
+opt_clean -purge
+write_json build/synth.json
+write_verilog -noattr build/netlist.v
+stat

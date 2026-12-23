@@ -1,0 +1,21 @@
+strash
+ifraig
+scorr
+strash
+dch -f
+dch -f
+if -K 4 -a -F 3 -A 4
+lutpack
+strash
+rewrite -l
+refactor -l
+balance -l
+strash
+if -K 4 -C 16 -F 2 -A 5 -a
+mfs2 -a -M 6 -W 4
+strash
+strash
+dch
+if -K 4 -C 16 -F 1 -A 2
+mfs2 -a -L 100
+mfs2 -a -M 6

@@ -1,0 +1,181 @@
+version: "3"
+
+vars:
+  BASE: ../byterv
+  SUBMISSION: ../..
+  MODEL: "{{.SUBMISSION}}/test/model"
+  RTL: rtl/core.v rtl/regfile16.v rtl/macc_vec.v rtl/adder8.v rtl/pc_chain.v
+  CELLS: "{{.BASE}}/rtl/lc.v {{.BASE}}/rtl/lut4.v {{.BASE}}/rtl/dff.v {{.BASE}}/rtl/macc_model.v"
+  FASM: '{{.FASM | default "bitstream/byte16.fasm"}}'
+  ABC_PERIOD: '{{.ABC_PERIOD | default "4.6"}}'
+  GLOBAL_ENABLES: 2
+  REFINE: '{{.REFINE | default "420"}}'
+  SEEDS: '{{.SEEDS | default "44"}}'
+  CLANG: '{{.CLANG | default "clang"}}'
+  BIT_GEN: '{{.BIT_GEN | default "uv run --no-project --with FABulous-bit-gen==0.4.0 bit_gen"}}'
+  PYTEST: "uv run -q --no-project --with pytest --with pytest-xdist --with llvmlite==0.50.0 pytest test -q -p no:cacheprovider --fasm {{.FASM}} --clang {{.CLANG}}"
+  FABRIC_ARGS: -I build/fabric -s byte16_fabric_tb -c build/fabric/rtl.f test/byte16_fabric_tb.v board/memory_port.v
+  COREMARK_REVISION: 96a71e474305e2ba177bcc5427a46f5429582bc8
+
+env:
+  CCACHE_DISABLE: "1"
+
+tasks:
+  default:
+    desc: Build every stage and run every test except test-spi; pass CLANG= a clang with the msp430 target
+    cmds:
+      - task: test-rtl
+      - task: test-netlist
+      - task: test-route
+      - task: test-fabric
+
+  test-rtl:
+    desc: 100 random C programs against the host compiler, then the RTL against the simulator in lockstep
+    deps: [build-reference, build-lockstep]
+    cmds:
+      - "{{.PYTEST}} -k 'host or lockstep' -n auto"
+
+  test-netlist:
+    desc: The mapped netlist and the RTL top, through their pads from random power-up state
+    deps: [build-reference, build-pads]
+    cmds:
+      - "{{.PYTEST}} -k 'pads or fits' -n auto"
+
+  test-route:
+    desc: Trace every pin of FASM back to its driver and compare with the netlist
+    deps: [netlist]
+    cmds:
+      - "{{.PYTEST}} -k route"
+
+  test-fabric:
+    desc: Run FASM on the eFPGA_top RTL with its configuration preset, 4 programs
+    deps: [build-reference, build-emulated]
+    cmds:
+      - "{{.PYTEST}} -m fabric -n 4"
+
+  test-spi:
+    desc: Load FASM into the eFPGA_top RTL over SPI, then run a program
+    deps: [build-reference, build-loaded]
+    cmds:
+      - "{{.PYTEST}} -m spi"
+
+  build-reference:
+    run: once
+    cmds:
+      - mkdir -p build
+      - g++ -O2 -std=c++20 test/reference.cpp -o build/reference
+
+  build-lockstep:
+    run: once
+    cmds:
+      - mkdir -p build/lockstep
+      - >-
+        verilator --cc --exe --build -O3 -Wno-fatal --x-initial unique --top-module lockstep_top -Mdir build/lockstep
+        -CFLAGS "-O2 -std=c++20" test/lockstep_top.v board/memory_port.v {{.RTL}} {{.BASE}}/rtl/lc_chain.v {{.CELLS}} test/lockstep.cpp
+        -o lockstep > build/lockstep/verilator.log 2>&1
+
+  netlist:
+    desc: Synthesise rtl/ and map it; netlist in build/netlist.txt
+    run: once
+    cmds:
+      - mkdir -p build
+      - yosys -q -s flow/synth.ys
+      - >-
+        ABC_DESIGN=build/pre.json ABC_EXE=$(which yosys-abc) ABC_PERIOD={{.ABC_PERIOD}}
+        yosys -q -p "read_rtlil build/pre.il; abc -lut 4 -exe $PWD/{{.BASE}}/flow/abc_timed.py -script flow/recipe.abc; script {{.BASE}}/flow/map.ys"
+      - python3 {{.BASE}}/flow/export.py build/synth.json build/netlist.txt {{.GLOBAL_ENABLES}}
+
+  build-pads:
+    deps: [netlist]
+    vars:
+      VERILATE: verilator --binary --timing -j 0 -Wno-fatal --x-initial unique --top-module byte16_pads_tb
+    cmds:
+      - mkdir -p build/rtl_pads build/netlist
+      - "{{.VERILATE}} -Mdir build/rtl_pads test/byte16_pads_tb.v board/memory_port.v rtl/byte16.v {{.RTL}} {{.BASE}}/rtl/lc_chain.v {{.CELLS}} > build/rtl_pads/verilator.log 2>&1"
+      - "{{.VERILATE}} -Mdir build/netlist test/byte16_pads_tb.v board/memory_port.v build/netlist.v {{.CELLS}} > build/netlist/verilator.log 2>&1"
+
+  model:
+    internal: true
+    run: once
+    cmds:
+      - mkdir -p build/model
+      - for f in {{.MODEL}}/fabulous/*.gz; do gunzip -c $f > build/model/$(basename $f .gz); done
+      - for f in {{.MODEL}}/timing/Cworst_125C/*.gz; do gunzip -c $f > build/model/t_$(basename $f .gz); done
+
+  pnr:
+    desc: Place and route build/netlist.txt with SEEDS seeds, each refined for REFINE s; route in build/route.fasm
+    deps: [netlist, model]
+    env:
+      RUSTFLAGS: -C target-cpu=native
+      CARGO_TARGET_DIR: "{{.ROOT_DIR}}/build/pnr"
+    cmds:
+      - cargo build -q --release --features single_phase --manifest-path {{.BASE}}/flow/pnr/Cargo.toml
+      - >-
+        build/pnr/release/pnr model=build/model skew=1 netlist=build/netlist.txt out=build/route.fasm threads=$(nproc)
+        seed=1 seeds={{.SEEDS}} keep=$(nproc) effort=10 sharpness=8 memory=0.98 momentum=0 settle=3000000 margin=0.93
+        growth=1 heat=0.03 refine={{.REFINE}} exponent=1 masking=1 paths=10 placed=0 wire=80 > build/pnr.log
+      - mv build/route.fasm.place build/route.place
+      - grep '^best' build/pnr.log
+
+  timing:
+    desc: Clock period of FASM with clock skew, and its 10 worst paths
+    deps: [netlist, model]
+    env:
+      RUSTFLAGS: -C target-cpu=native
+      CARGO_TARGET_DIR: "{{.ROOT_DIR}}/build/pnr"
+    cmds:
+      - cargo build -q --release --features single_phase --manifest-path {{.BASE}}/flow/pnr/Cargo.toml
+      - >-
+        build/pnr/release/pnr model=build/model netlist=build/netlist.txt time={{.FASM}}
+        start={{.FASM | replace ".fasm" ".place"}} skew=1 masking=1 threads=4 paths=10
+
+  bitstream:
+    desc: Turn FASM into a bitstream, build/fabric/byte16.hex
+    deps: [model]
+    run: once
+    cmds:
+      - mkdir -p build/fabric
+      - cp {{.FASM}} build/fabric/byte16.fasm
+      - "{{.BIT_GEN}} -genBitstream build/fabric/byte16.fasm build/model/bitStreamSpec.bin build/fabric/byte16.bin > build/fabric/bit_gen.log"
+      - python3 {{.SUBMISSION}}/test/scripts/makehex.py build/fabric/byte16.bin 65536 build/fabric/byte16.hex
+
+  fabric-inputs:
+    internal: true
+    deps: [bitstream]
+    run: once
+    cmds:
+      - python3 {{.BASE}}/test/fabric_sim.py {{.FASM | replace ".fasm" ".place"}} {{.SUBMISSION}} build/fabric/byte16.vh
+
+  build-emulated:
+    deps: [fabric-inputs]
+    cmds:
+      - iverilog -g2012 -D EMULATION {{.FABRIC_ARGS}} -o build/fabric/emulated.vvp > build/fabric/emulated.log 2>&1
+      - "! grep -m1 'Emulate_Bitstream undefined' build/fabric/emulated.log"
+
+  build-loaded:
+    deps: [fabric-inputs]
+    cmds:
+      - iverilog -g2012 {{.FABRIC_ARGS}} -o build/fabric/loaded.vvp > build/fabric/loaded.log 2>&1
+
+  coremark:
+    desc: Compile CoreMark, run it on the RTL and the mapped netlist and check its CRCs; log in build/coremark/run.log
+    deps: [build-reference, build-lockstep, build-pads]
+    vars:
+      SRC: build/coremark/src
+      DIR: build/coremark
+    cmds:
+      - mkdir -p {{.SRC}}
+      - test -f {{.SRC}}/coremark.h || curl -sfL https://github.com/eembc/coremark/archive/{{.COREMARK_REVISION}}.tar.gz | tar -xz -C {{.SRC}} --strip-components=1
+      - >-
+        uv run -q --script compiler/cli.py {{.SRC}}/core_main.c {{.SRC}}/core_list_join.c {{.SRC}}/core_matrix.c
+        {{.SRC}}/core_state.c {{.SRC}}/core_util.c {{.BASE}}/sw/coremark/core_portme.c -o {{.DIR}}/coremark --clang {{.CLANG}}
+        -f -I{{.BASE}}/sw/coremark -f -I{{.SRC}} -f -DITERATIONS=1 -f '-DFLAGS_STR="-O3"'
+      - build/lockstep/lockstep {{.DIR}}/coremark.bin | tee {{.DIR}}/run.log
+      - build/reference {{.DIR}}/coremark.bin {{.DIR}}/expected.txt
+      - for: ["seedcrc          : 0xe9f5", "crclist       : 0xe714", "crcmatrix     : 0x1fd7", "crcstate      : 0x8e3a"]
+        cmd: grep -qF '{{.ITEM}}' {{.DIR}}/run.log
+      - python3 {{.SUBMISSION}}/test/scripts/makehex.py {{.DIR}}/coremark.bin 65536 {{.DIR}}/coremark.hex
+      - >-
+        build/netlist/Vbyte16_pads_tb +verilator+rand+reset+2 +verilator+seed+1
+        +image={{.DIR}}/coremark.hex +trace={{.DIR}}/netlist.txt +cycles=5000000
+      - cmp {{.DIR}}/expected.txt {{.DIR}}/netlist.txt

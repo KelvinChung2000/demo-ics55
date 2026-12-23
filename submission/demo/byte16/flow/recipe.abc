@@ -1,0 +1,47 @@
+strash
+ifraig
+scorr
+strash
+rewrite -z -l
+refactor -z -l
+balance -l
+dch -f
+if -K 4 -a
+mfs2 -a -W 6 -F 60 -D 6 -L 200
+strash
+dc2
+dch -f
+if -K 4 -a
+mfs2 -a -W 6 -F 60 -D 6 -L 200
+strash
+balance
+resub -K 6
+rewrite
+resub -K 6 -N 2
+refactor
+resub -K 8
+balance
+resub -K 8 -N 2
+rewrite
+resub -K 10
+rewrite -z
+resub -K 10 -N 2
+balance
+resub -K 12
+refactor -z
+resub -K 12 -N 2
+rewrite -z
+balance
+rewrite -z -l
+refactor -z -l
+balance -l
+dch -f
+if -K 4 -C 16 -F 2 -A 5 -a
+mfs2 -a -M 6 -W 4
+mfs2 -a -W 6 -F 60 -D 6 -L 200
+strash
+strash
+dch
+if -K 4 -C 16 -F 1 -A 2
+mfs2 -a -L 100
+mfs2

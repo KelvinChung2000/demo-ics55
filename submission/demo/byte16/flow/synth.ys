@@ -1,0 +1,22 @@
+read_verilog -sv rtl/byte16.v rtl/core.v rtl/regfile16.v rtl/macc_vec.v ../byterv/rtl/mux4.v ../byterv/rtl/lc_chain.v rtl/adder8.v rtl/pc_chain.v
+read_verilog -lib ../byterv/flow/cells.v
+hierarchy -top byte16
+proc
+flatten
+opt -full
+fsm -nomap
+wreduce
+peepopt
+opt_clean
+opt_dff
+share
+opt -full
+techmap
+opt -full
+dfflegalize -cell $_DFF_P_ x -cell $_DFFE_PP_ x -cell $_SDFF_PP?_ x -cell $_SDFFE_PP?P_ x -mince 4 -minsrst 4
+opt -full -nodffe -nosdff
+select -assert-none t:$_SDFFCE_*
+techmap -map ../byterv/flow/ff_box.v
+opt_clean
+write_rtlil build/pre.il
+write_json build/pre.json

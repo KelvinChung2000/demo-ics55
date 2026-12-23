@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from itertools import count
 
 from ir import (
+    ARGS,
     SIDE,
     Block,
+    Callee,
     Const,
     Func,
     Inst,
@@ -27,6 +30,7 @@ from ir import (
 from read_ll import FOLD, fold
 
 _names = count()
+SHORT_RETURN = 12
 PURE = {
     "add",
     "sub",
@@ -1052,6 +1056,22 @@ def sink(f: Func) -> None:
                 changed = True
 
 
+def follow_steps(f: Func) -> None:
+    """After q = p + c, address from q what other blocks address from p, so that p can end at q."""
+    dom = dominators(f)
+    carried = {v for b in f.blocks for p in b.phis for v in p.args.values()}
+    for step in [i for b in f.blocks for i in b.insts if i.op == "add" and i.outs[0] in carried]:
+        p, c = step.args
+        if not isinstance(p, Val) or not isinstance(c, Const) or not 0 < c.n < 32:
+            continue
+        for b in f.blocks:
+            if b is step.block or step.block not in dom[b]:
+                continue
+            for i in b.insts:
+                if i.op == "add" and i.args[0] is p and isinstance(i.args[1], Const) and i.args[1] != c:
+                    i.args = [step.outs[0], const(i.args[1].n - c.n)]
+
+
 def optimise(f: Func) -> None:
     dce(f)
     simplify(f)
@@ -1075,6 +1095,74 @@ def optimise(f: Func) -> None:
     split_conditions(f)
     reuse_tested(f)
     loops(f)
+    follow_steps(f)
     sink(f)
     dce(f)
     loops(f)
+
+
+def early_return(f: Func) -> Func | None:
+    """The first test of f with its short way to a return, or None. Its other way is a jump to the whole of f."""
+    entry = f.blocks[0]
+    if len(entry.succs) != 2 or f.variadic or len(f.params) > ARGS or f.slots and uses_slot(entry):
+        return None
+    if entry.preds or any(i.op in SIDE for i in entry.insts[:-1]):
+        return None
+    for short, rest in (entry.succs, entry.succs[::-1]):
+        way = reachable(short)
+        insts = [i for b in way for i in b.insts]
+        returns = all(b.succs or b.term.op == "ret" for b in way) and not any(l.header in way for l in loops(f))
+        if not returns or rest in way or len(insts) > SHORT_RETURN or any(i.op == "call" for i in insts):
+            continue
+        if any(uses_slot(b) for b in way) or not any(i.op == "call" for b in reachable(rest) for i in b.insts):
+            continue
+        quick = copy_blocks(f, [b for b in f.blocks if b is entry or b in way])
+        jump = Inst("tail", list(quick.params), callee=Callee(f"{f.name}.slow"))
+        quick.blocks[0].succs[entry.succs.index(rest)] = rejoin = Block("rejoin", insts=[jump])
+        quick.blocks.append(rejoin)
+        recompute_cfg(quick)
+        dce(quick)
+        sink(quick)
+        loops(quick)
+        return quick
+    return None
+
+
+def copy_blocks(f: Func, blocks: list[Block]) -> Func:
+    """A copy of f with these blocks alone, whose edges to other blocks still lead into f."""
+    block = {b: Block(b.name) for b in blocks}
+    values = [
+        *f.params,
+        *(p.out for b in blocks for p in b.phis),
+        *(o for b in blocks for i in b.insts for o in i.outs),
+    ]
+    value = {v: Val(zext8=v.zext8, sext8=v.sext8, boolean=v.boolean) for v in values}
+
+    def new(v: Opd) -> Opd:
+        return value[v] if isinstance(v, Val) else v
+
+    for b, c in block.items():
+        c.succs = [block.get(s, s) for s in b.succs]
+        c.phis = [Phi(value[p.out], {block[q]: new(v) for q, v in p.args.items() if q in block}) for p in b.phis]
+        for i in b.insts:
+            copy = replace(i, args=[new(v) for v in i.args], outs=[value[o] for o in i.outs], block=c)
+            for o in copy.outs:
+                o.defn = copy
+            c.insts.append(copy)
+    return Func(f.name, [value[v] for v in f.params], list(block.values()), [])
+
+
+def reachable(b: Block) -> set[Block]:
+    seen: set[Block] = set()
+    stack = [b]
+    while stack:
+        x = stack.pop()
+        if x not in seen:
+            seen.add(x)
+            stack.extend(x.succs)
+    return seen
+
+
+def uses_slot(b: Block) -> bool:
+    values = [v for i in b.insts for v in i.args] + [v for p in b.phis for v in p.args.values()]
+    return any(isinstance(v, Slot) for v in values)

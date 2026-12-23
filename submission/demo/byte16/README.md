@@ -4,9 +4,9 @@ byte16 is a 16-bit CPU with its own instruction set and C compiler. It uses 795 
 
 | Result | byte16 | byterv | Source |
 |---|---:|---:|---|
-| CoreMark, LLVM 22 for both | 1,137,346 cycles | 2,109,072 cycles | RTL simulation, one iteration |
+| CoreMark, LLVM 22 for both | 1,073,724 cycles | 2,109,072 cycles | RTL simulation, one iteration |
 | Clock period | 12.704 ns | 12.882 ns | `task timing`, ss 125 °C Cworst with clock skew |
-| Time per iteration | 14.45 ms | 27.17 ms | product of the two |
+| Time per iteration | 13.64 ms | 27.17 ms | product of the two |
 
 **The clock period is an estimate.** No signoff STA confirms it, and it leaves out the external memory. The `byterv` cycle count is for a build with the same LLVM version and passes as byte16, which `byterv`'s own `task coremark` does not make. CoreMark ran one iteration in simulation, so the score is not a certified one.
 

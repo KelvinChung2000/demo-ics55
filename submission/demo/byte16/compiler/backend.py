@@ -5,11 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from ir import Block, Const, Func, Inst, Opd, Phi, Slot, Sym, Val, loops, recompute_cfg
-from isa import LR, OPS, SP, Fmt
+from ir import ARGS, Block, Const, Func, Inst, Opd, Phi, Slot, Sym, Val, loops, recompute_cfg
+from isa import LR, OPS, SP, Fmt, is_branch
 from opt import most
 
-ARGS = 6
 CLOBBERED = [0, 1, 2, 3, 4, 5, 6, 7, 14]
 POINTER = 6
 INDIRECT = "*"
@@ -98,6 +97,24 @@ def conflict(a: MI, b: MI) -> bool:
         and b.op in access
         and (a.op in memory or b.op in memory)
     )
+
+
+def step_late(insts: list[MI]) -> list[MI]:
+    """Move q = p + k below the last use of p, so that both can share a register."""
+    out = list(insts)
+    for step in [i for i in insts if i.op == "addi"]:
+        at = out.index(step)
+        copy = out[at - 1] if at else step
+        if copy.op != "mov" or copy.n != step.n or copy.m < 16:
+            continue
+        last = at
+        for k, i in enumerate(out[at + 1 :], at + 1):
+            if step.n in (*i.reads(), *i.writes()) or copy.m in i.writes() or is_branch(i.op):
+                break
+            if copy.m in i.reads():
+                last = k
+        out[at - 1 : last + 1] = [*out[at + 1 : last + 1], copy, step]
+    return out
 
 
 def s16(n: int) -> int:
@@ -326,7 +343,13 @@ class Select:
 
     def address(self, p: Opd, off: int, size: int) -> tuple[int, int]:
         lim = 32 if size == 2 else 16
-        if isinstance(p, Val) and p.defn and p.defn.op == "add" and isinstance(p.defn.args[1], Const):
+        if (
+            isinstance(p, Val)
+            and p.defn
+            and p.defn.op == "add"
+            and isinstance(p.defn.args[1], Const)
+            and (p.defn.block is self.cur or self.only_address(p))
+        ):
             t = off + s16(p.defn.args[1].n)
             if 0 <= t < lim - 2 and t % size == 0 and isinstance(p.defn.args[0], Val):
                 return self.r(p.defn.args[0]), t
@@ -396,7 +419,7 @@ class Select:
                 self.inst(i)
             self.copies(b)
             self.term(b.term)
-            body[b] = self.out
+            body[b] = step_late(self.out)
         for b in f.blocks:
             m = self.mb[b]
             m.succs = [self.mb[s] for s in b.succs]
@@ -440,6 +463,14 @@ class Select:
                 for r, v in self.saved.items():
                     self.emit(MI("mov", r, v))
                 self.emit(MI("jmpr", self.link, uses=(*range(len(i.args)), *self.saved, SP)))
+            case "tail":
+                assert i.callee
+                for k, v in enumerate(i.args):
+                    self.mov(k, v)
+                for r, v in self.saved.items():
+                    self.emit(MI("mov", r, v))
+                self.emit(MI("mov", LR, self.link))
+                self.emit(MI("braL", target=i.callee.name, uses=(*range(len(i.args)), *self.saved, LR, SP)))
             case "unreachable":
                 self.emit(MI("bra.kt", target=self.mb[b]))
             case _:

@@ -8,6 +8,12 @@ from dataclasses import dataclass, field, replace
 from backend import INDIRECT, MB, MI, POINTER, SAVED, MFunc
 from ir import Data, Sym
 from isa import LOADS, LR, OPS, SP, STORES, Fmt, encode, is_branch, is_bus, words
+from regalloc import live_in
+
+NEAR = 120
+FAR_EXTRA = 3.0
+FAR_CHECK = 1.0
+ARRANGE_TRIES = 1500
 
 
 def adjust(n: int, k: int) -> MI:
@@ -62,7 +68,7 @@ def skip_empty(mf: MFunc) -> None:
         mf.blocks.remove(e)
 
 
-def place(mf: MFunc) -> None:
+def place(mf: MFunc, rng: random.Random) -> None:
     """Join blocks into chains along their most frequent edges."""
     skip_empty(mf)
     chain = {b: [b] for b in mf.blocks}
@@ -77,15 +83,8 @@ def place(mf: MFunc) -> None:
         x += y
         for c in y:
             chain[c] = x
-    order: list[MB] = []
-    seen: set[int] = set()
-    for b in mf.blocks:
-        c = chain[b]
-        if id(c) not in seen:
-            seen.add(id(c))
-            order += c
-    first = chain[mf.blocks[0]]
-    order = first + [b for b in order if b not in first]
+    chains = list({id(c): c for c in [chain[b] for b in mf.blocks]}.values())
+    order = [b for c in arrange(chains, rng) for b in c]
     for k, b in enumerate(order):
         nxt = order[k + 1] if k + 1 < len(order) else None
         t = b.insts
@@ -105,6 +104,35 @@ def place(mf: MFunc) -> None:
         elif t[-1].op == "bra.kt" and t[-1].target is nxt:
             t.pop()
     mf.blocks = order
+
+
+def arrange(chains: list[list[MB]], rng: random.Random) -> list[list[MB]]:
+    """Reorder all chains but the first so that frequent jumps stay short."""
+    size = {b: sum(words(i.op) for i in b.insts) for c in chains for b in c}
+    jumps = [(b, s, p) for c in chains for b in c for s, p in zip(b.succs, b.prob, strict=True)]
+
+    def cost(order: list[list[MB]]) -> float:
+        at: dict[MB, int] = {}
+        end: dict[MB, int] = {}
+        word = 0
+        for b in (b for c in order for b in c):
+            at[b] = word
+            word += size[b]
+            end[b] = word
+        total = 0.0
+        for b, s, p in jumps:
+            distance = abs(at[s] - end[b])
+            total += b.freq * (p * distance / NEAR if distance < NEAR else FAR_EXTRA * p + FAR_CHECK)
+        return total
+
+    best, order = cost(chains), chains
+    for _ in range(ARRANGE_TRIES if len(chains) > 2 else 0):
+        trial = list(order)
+        moved = trial.pop(rng.randrange(1, len(trial)))
+        trial.insert(rng.randrange(1, len(trial) + 1), moved)
+        if (now := cost(trial)) <= best:
+            best, order = now, trial
+    return order
 
 
 def slot_ok(i: MI) -> bool:
@@ -225,7 +253,7 @@ def search(body: list[MI], tail: list[MI], tries: int, rng: random.Random, b: MB
     for j in range(n):
         for i, d in need[j]:
             succs[i].append((j, d))
-    reads = set(branch.reads()) | set(branch.defs) if branch else set()
+    reads = {branch.n} if branch and branch.op == "jmpr" else set()
     can_fill = branch is not None and branch.op in ("bt.kt", "bf.kt", "bra.kt", "jmpr") and len(tail) == 1
     p_taken = (
         1.0
@@ -307,9 +335,11 @@ class Program:
 
 def finish(mf: MFunc, rng: random.Random, prog: Program) -> None:
     frame(mf)
-    place(mf)
-    for b in mf.blocks:
+    place(mf, rng)
+    for b, after in zip(mf.blocks, [*mf.blocks[1:], None], strict=True):
         schedule(b, rng)
+        if after is not None:
+            start_early(mf, b, after)
     split = copy_from_target(mf)
     lines: list[MI | str] = [mf.name]
     for b in mf.blocks:
@@ -320,6 +350,23 @@ def finish(mf: MFunc, rng: random.Random, prog: Program) -> None:
         else:
             lines += b.insts
     prog.items += legalise(link_pointers(lines, mf.name))
+
+
+def start_early(mf: MFunc, b: MB, after: MB) -> None:
+    """Replace the wait between a load and the branch on its T by an instruction of the next block, if that is safe."""
+    wait = next((k for k, i in enumerate(b.insts) if i.op == "nop"), None)
+    if wait is None or not is_branch(b.insts[wait + 1].op) or [p for p in mf.blocks if after in p.succs] != [b]:
+        return
+    if after not in b.succs or b.insts[-1].op not in ("bt.kt", "bf.kt"):
+        return
+    needed = set().union(*(live_in(mf)[s] for s in b.succs if s is not after))
+    need = deps(after.insts)
+    for k, i in enumerate(after.insts):
+        o = OPS[i.op]
+        plain = slot_ok(i) and not is_bus(i.op) and not (o.t_in or o.t_out or o.p_in or o.p_out)
+        if plain and not need[k] and not needed & set(i.writes()):
+            b.insts[wait] = after.insts.pop(k)
+            return
 
 
 def link_pointers(lines: list[MI | str], name: str) -> list[MI | str]:
@@ -340,7 +387,8 @@ def copy_from_target(mf: MFunc) -> set[MI]:
     for b in mf.blocks:
         if not b.insts:
             continue
-        i = b.insts[-1]
+        at = -2 if len(b.insts) > 1 and b.insts[-2].op in ("bt.kt", "bf.kt") else -1
+        i = b.insts[at]
         if i.op not in ("bt.kt", "bf.kt", "bra.kt") or not isinstance(i.target, MB) or not i.target.insts:
             continue
         p = 1.0 if i.op == "bra.kt" else b.prob[b.succs.index(i.target)]
@@ -348,8 +396,8 @@ def copy_from_target(mf: MFunc) -> set[MI]:
         if first.op == "mul" or p < 0.6 or not slot_ok(first) or i.target is b and len(b.insts) < 2:
             continue
         split.add(first)
-        b.insts[-1] = MI(i.op[:-2] + ("al" if i.op[:3] == "bra" else "kn"), target=i.target.name + "+1")
-        b.insts.append(replace(first))
+        jump = MI(i.op[:-2] + ("al" if i.op[:3] == "bra" else "kn"), target=i.target.name + "+1")
+        b.insts[len(b.insts) + at : len(b.insts) + at + 1] = [jump, replace(first)]
     return split
 
 
@@ -381,7 +429,7 @@ def name_of(i: MI) -> str:
     return i.target.name if isinstance(i.target, MB) else str(i.target)
 
 
-def assemble(prog: Program) -> tuple[bytes, dict[str, int]]:
+def assemble(prog: Program) -> tuple[bytes, dict[str, int], list[MI | str]]:
     items = list(prog.items)
     far = {"bt": "btL", "bf": "bfL", "br": "braL"}
     while True:
@@ -460,7 +508,7 @@ def assemble(prog: Program) -> tuple[bytes, dict[str, int]]:
     at["__bss_end"] = len(image)
     for pc, s in fix:
         image[pc : pc + 2] = ((at[s.name] + s.off) & 0xFFFF).to_bytes(2, "little")
-    return bytes(image), at
+    return bytes(image), at, items
 
 
 INTERRUPT = "interrupt"

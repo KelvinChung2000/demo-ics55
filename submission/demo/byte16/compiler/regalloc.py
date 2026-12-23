@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from backend import CLOBBERED, MB, MI, MFunc
+from backend import CLOBBERED, MB, MI, SAVED, MFunc
 from isa import OPS, SP, is_branch
 
 COLOURS = [*range(15)]
@@ -32,6 +32,15 @@ def liveness(mf: MFunc) -> dict[MB, set[int]]:
                 out[b] = o
                 changed = True
     return out
+
+
+def live_in(mf: MFunc) -> dict[MB, set[int]]:
+    live = liveness(mf)
+    for b, registers in live.items():
+        for i in reversed(b.insts):
+            registers -= set(i.writes())
+            registers |= set(i.reads())
+    return live
 
 
 def drop_dead(mf: MFunc) -> None:
@@ -214,7 +223,7 @@ def colour(mf: MFunc, no_spill: set[int]) -> bool:
             spilled.append(x)
             continue
         want = [colours[t] for t in hint.get(x, []) if t in colours and colours[t] in free]
-        colours[x] = want[0] if want else next(c for c in (*CLOBBERED, *range(8, 14)) if c in free)
+        colours[x] = want[0] if want else next(c for c in (*CLOBBERED, *SAVED) if c in free)
     if not spilled:
         for b in mf.blocks:
             for i in b.insts:
@@ -231,6 +240,7 @@ def allocate(mf: MFunc) -> None:
     no_spill: set[int] = set()
     for _ in range(60):
         if colour(mf, no_spill):
+            forward_spills(mf)
             return
     raise RuntimeError(f"{mf.name}: register allocation did not converge")
 
@@ -294,45 +304,94 @@ def flag_ranges(insts: list[MI]) -> list[list[MI]]:
     return parts
 
 
-def share_slots(mf: MFunc) -> None:
-    """Let spilled values that are never live together use one frame slot."""
+def spill_slot(i: MI) -> int | None:
+    return i.frame[1] if i.frame and i.frame[0] == "spill" else None
 
-    def ref(i: MI) -> int | None:
-        return i.frame[1] if i.frame and i.frame[0] == "spill" else None
 
-    live_in: dict[MB, set[int]] = {b: set() for b in mf.blocks}
-    adj: dict[int, set[int]] = {k: set() for k in range(mf.spills)}
-
-    def scan(b: MB, live: set[int], note: bool) -> set[int]:
+def forward_spills(mf: MFunc) -> None:
+    """Take a reloaded value from a register that still holds it, then drop the stores that nothing reloads."""
+    preds: dict[MB, list[MB]] = {b: [] for b in mf.blocks}
+    for b in mf.blocks:
+        for s in b.succs:
+            preds[s].append(b)
+    held_out: dict[MB, dict[int, set[int]]] = {}
+    for b in mf.blocks:
+        before = preds[b][0] if len(preds[b]) == 1 else b
+        held = {slot: set(registers) for slot, registers in held_out.get(before, {}).items()}
+        out: list[MI] = []
+        for i in b.insts:
+            slot = spill_slot(i)
+            if i.op == "ldw" and slot is not None and held.get(slot):
+                if i.n in held[slot]:
+                    continue
+                i = MI("mov", i.n, min(held[slot]))
+            for registers in held.values():
+                registers -= set(i.writes())
+            if slot is not None:
+                held[slot] = {i.n} if i.op == "stw" else held.get(slot, set()) | {i.n}
+            out.append(i)
+        b.insts = out
+        held_out[b] = held
+    live_out = slot_liveness(mf)
+    for b in mf.blocks:
+        live = set(live_out[b])
+        keep: list[MI] = []
         for i in reversed(b.insts):
-            s = ref(i)
-            if s is None:
-                continue
-            if i.op == "stw":
-                live.discard(s)
-                if note:
-                    for t in live:
-                        adj[s].add(t)
-                        adj[t].add(s)
-            else:
-                live.add(s)
-        return live
+            slot = spill_slot(i)
+            if slot is not None:
+                if i.op == "stw" and slot not in live:
+                    continue
+                (live.discard if i.op == "stw" else live.add)(slot)
+            keep.append(i)
+        b.insts = keep[::-1]
 
+
+def slot_liveness(mf: MFunc) -> dict[MB, set[int]]:
+    """The spill slots that are live at the end of each block."""
+    live_in: dict[MB, set[int]] = {b: set() for b in mf.blocks}
+    live_out: dict[MB, set[int]] = {b: set() for b in mf.blocks}
     changed = True
     while changed:
         changed = False
         for b in reversed(mf.blocks):
-            n = scan(b, set().union(*(live_in[s] for s in b.succs)) if b.succs else set(), False)
-            if n != live_in[b]:
-                live_in[b] = n
+            live_out[b] = set().union(*(live_in[s] for s in b.succs))
+            live = set(live_out[b])
+            for i in reversed(b.insts):
+                slot = spill_slot(i)
+                if slot is not None:
+                    (live.discard if i.op == "stw" else live.add)(slot)
+            if live != live_in[b]:
+                live_in[b] = live
                 changed = True
-    for b in mf.blocks:
-        scan(b, set().union(*(live_in[s] for s in b.succs)) if b.succs else set(), True)
+    return live_out
+
+
+def share_slots(mf: MFunc) -> None:
+    """Let spilled values that are never live together use one frame slot, with the busiest slot first."""
+    adj: dict[int, set[int]] = {k: set() for k in range(mf.spills)}
+    for b, live in slot_liveness(mf).items():
+        for i in reversed(b.insts):
+            slot = spill_slot(i)
+            if slot is None:
+                continue
+            if i.op == "stw":
+                live.discard(slot)
+                for other in live:
+                    adj[slot].add(other)
+                    adj[other].add(slot)
+            else:
+                live.add(slot)
     colour: dict[int, int] = {}
     for s in range(mf.spills):
         colour[s] = next(c for c in range(mf.spills) if c not in {colour[t] for t in adj[s] if t in colour})
+    use = dict.fromkeys(colour.values(), 0.0)
     for b in mf.blocks:
         for i in b.insts:
-            if (s := ref(i)) is not None:
-                i.frame = ("spill", colour[s])
-    mf.spills = max(colour.values(), default=-1) + 1
+            if (slot := spill_slot(i)) is not None:
+                use[colour[slot]] += b.freq
+    order = {c: k for k, c in enumerate(sorted((c for c in use if use[c]), key=lambda c: -use[c]))}
+    for b in mf.blocks:
+        for i in b.insts:
+            if (slot := spill_slot(i)) is not None:
+                i.frame = ("spill", order[colour[slot]])
+    mf.spills = len(order)

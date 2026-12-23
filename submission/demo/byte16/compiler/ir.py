@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from itertools import count
 
 _ids = count()
+ARGS = 6
 
 
 @dataclass(eq=False)
@@ -127,7 +128,7 @@ class Data:
     bss: bool
 
 
-SIDE = {"store", "store8", "call", "ret", "br", "cbr", "switch", "unreachable", "vload", "vload8", "addcarry"}
+SIDE = {"store", "store8", "call", "ret", "tail", "br", "cbr", "switch", "unreachable", "vload", "vload8", "addcarry"}
 
 
 def recompute_cfg(f: Func) -> None:

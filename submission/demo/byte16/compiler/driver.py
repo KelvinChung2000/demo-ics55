@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from backend import INDIRECT, Select
 from emit import INTERRUPT, Program, assemble, crt0, finish, interrupt_entry
 from ir import Sym
-from opt import optimise
+from opt import early_return, optimise
 from read_ll import Reader
 from regalloc import allocate, share_slots
 
@@ -40,14 +40,19 @@ def compile_module(text: str) -> Compiled:
             continue
         function = functions[name]
         optimise(function)
-        machine = Select(function).run()
-        allocate(machine)
-        share_slots(machine)
-        insts = [inst for block in machine.blocks for inst in block.insts]
-        todo += [str(inst.target) for inst in insts if inst.op == "jsrL" and inst.target != INDIRECT]
-        todo += [inst.imm.name for inst in insts if isinstance(inst.imm, Sym) and inst.imm.name in functions]
-        finish(machine, rng, program)
-        spill_slots[name] = machine.spills
-    image, symbols = assemble(program)
-    listing = "\n".join(f"{item}:" if isinstance(item, str) else f"    {item}" for item in program.items)
+        parts = [function]
+        if quick := early_return(function):
+            parts.append(quick)
+            function.name += ".slow"
+        for part in parts:
+            machine = Select(part).run()
+            allocate(machine)
+            share_slots(machine)
+            insts = [inst for block in machine.blocks for inst in block.insts]
+            todo += [str(inst.target) for inst in insts if inst.op == "jsrL" and inst.target != INDIRECT]
+            todo += [inst.imm.name for inst in insts if isinstance(inst.imm, Sym) and inst.imm.name in functions]
+            finish(machine, rng, program)
+            spill_slots[part.name] = machine.spills
+    image, symbols, items = assemble(program)
+    listing = "\n".join(f"{item}:" if isinstance(item, str) else f"    {item}" for item in items)
     return Compiled(image=image, symbols=symbols, listing=listing, spill_slots=spill_slots)
